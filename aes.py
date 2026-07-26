@@ -122,7 +122,7 @@ def aes_encrypt_block(plaintext, key):
 
     state = _bytes_to_state(plaintext)
     round_keys = _expand_key(key)
-
+    
     _add_round_key(state, round_keys[0])
 
     for round_index in range(1, 10):
