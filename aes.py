@@ -1,138 +1,172 @@
+# Full AES-128 implemented using neural networks compiled by Algorithm 1
+# Every sub-operation (SBox, MUL2, MUL3) is a compiled ReLU network
+
 from itertools import product
 from utils import aes_sbox, mul2, mul3, int_to_bits, bits_to_int
 from compiler import boolean_to_nn, predict
 
+# ── Compile the three AES sub-operations into neural networks ──────────────────
+# sbox network is a neural network,to build it we first need a truth table
+# product([0,1], repeat=8) produces combinations of 0,1 with size 8 meaning total 256 combinations
 
-# S-box network
+# SubBytes: non-linear byte substitution
 sbox_truth_table = {}
 for bits in product([0, 1], repeat=8):
     sbox_truth_table[bits] = aes_sbox(bits)
-
 sbox_network = boolean_to_nn(sbox_truth_table)
 
+# {
+#     (0,0,0,0,0,0,0,0): (0,1,1,0,0,0,1,1),   # 0x00 → 0x63
+#     (0,0,0,0,0,0,0,1): (0,1,1,1,1,1,0,0),   # 0x01 → 0x7c
+#     ...
+#     (0,1,0,1,0,0,1,1): (1,1,1,0,1,1,0,1),   # 0x53 → 0xED
+#     ...
+#     (1,1,1,1,1,1,1,1): (0,0,0,1,0,1,1,0),   # 0xff → 0x16
+# }
 
-# MUL2 and MUL3 networks
+
+# MUL2: multiply by 2 in GF(2^8), used in MixColumns
 mul2_truth_table = {}
 for bits in product([0, 1], repeat=8):
     mul2_truth_table[bits] = mul2(bits)
-
 mul2_network = boolean_to_nn(mul2_truth_table)
 
-
+# MUL3: multiply by 3 in GF(2^8), used in MixColumns
 mul3_truth_table = {}
 for bits in product([0, 1], repeat=8):
     mul3_truth_table[bits] = mul3(bits)
-
 mul3_network = boolean_to_nn(mul3_truth_table)
 
+# ── Helper: run one byte through a compiled network ───────────────────────────
 
-def _nn_sbox(byte):
+def run_network(network, byte):
+    # Convert byte to bits, run through network, convert result back to byte
     bits = int_to_bits(byte)
-    outputs = predict(sbox_network, bits)
-    return bits_to_int(tuple(1 if value > 0 else 0 for value in outputs))
+    output = predict(network, bits)
 
+    result_bits = []
+    for value in output:
+        if value > 0:
+            result_bits.append(1)
+        else:
+            result_bits.append(0)
 
-def _nn_mul2(byte):
-    bits = int_to_bits(byte)
-    outputs = predict(mul2_network, bits)
-    return bits_to_int(tuple(1 if value > 0 else 0 for value in outputs))
+    return bits_to_int(tuple(result_bits))
 
+# ── AES state helpers ──────────────────────────────────────────────────────────
 
-def _nn_mul3(byte):
-    bits = int_to_bits(byte)
-    outputs = predict(mul3_network, bits)
-    return bits_to_int(tuple(1 if value > 0 else 0 for value in outputs))
-
-
-def _bytes_to_state(block):
+def bytes_to_state(block):
+    # AES state is a 4x4 matrix of bytes, filled column by column
     state = [[0] * 4 for _ in range(4)]
     for col in range(4):
         for row in range(4):
-            state[row][col] = block[row + (col * 4)]
+            state[row][col] = block[row + col * 4]
     return state
 
-
-def _state_to_bytes(state):
-    return bytes(state[row][col] for col in range(4) for row in range(4))
-
-
-def _add_round_key(state, round_key):
+def state_to_bytes(state):
+    # Read state back out column by column
+    result = []
     for col in range(4):
         for row in range(4):
-            state[row][col] ^= round_key[row + (col * 4)]
+            result.append(state[row][col])
+    return bytes(result)
 
+# ── AES round operations ───────────────────────────────────────────────────────
 
-def _sub_bytes(state):
+def add_round_key(state, round_key):
+    # ARK: XOR every byte of the state with the round key
     for col in range(4):
         for row in range(4):
-            state[row][col] = _nn_sbox(state[row][col])
+            state[row][col] = state[row][col] ^ round_key[row + col * 4]
 
+def sub_bytes(state):
+    # SB: substitute every byte through the neural S-Box network
+    for col in range(4):
+        for row in range(4):
+            state[row][col] = run_network(sbox_network, state[row][col])
 
-def _shift_rows(state):
+def shift_rows(state):
+    # SR: rotate each row left by its row index (no computation, just reordering)
     state[1] = [state[1][1], state[1][2], state[1][3], state[1][0]]
     state[2] = [state[2][2], state[2][3], state[2][0], state[2][1]]
     state[3] = [state[3][3], state[3][0], state[3][1], state[3][2]]
 
-
-def _mix_columns(state):
+def mix_columns(state):
+    # MC: multiply each column by the fixed MixColumns matrix using neural networks
+    # Formula per column [a0,a1,a2,a3]:
+    #   new_a0 = MUL2(a0) ^ MUL3(a1) ^ a2       ^ a3
+    #   new_a1 = a0       ^ MUL2(a1) ^ MUL3(a2) ^ a3
+    #   new_a2 = a0       ^ a1       ^ MUL2(a2) ^ MUL3(a3)
+    #   new_a3 = MUL3(a0) ^ a1       ^ a2       ^ MUL2(a3)
     for col in range(4):
         a0 = state[0][col]
         a1 = state[1][col]
         a2 = state[2][col]
         a3 = state[3][col]
 
-        state[0][col] = _nn_mul2(a0) ^ _nn_mul3(a1) ^ a2 ^ a3
-        state[1][col] = a0 ^ _nn_mul2(a1) ^ _nn_mul3(a2) ^ a3
-        state[2][col] = a0 ^ a1 ^ _nn_mul2(a2) ^ _nn_mul3(a3)
-        state[3][col] = _nn_mul3(a0) ^ a1 ^ a2 ^ _nn_mul2(a3)
+        state[0][col] = run_network(mul2_network, a0) ^ run_network(mul3_network, a1) ^ a2 ^ a3
+        state[1][col] = a0 ^ run_network(mul2_network, a1) ^ run_network(mul3_network, a2) ^ a3
+        state[2][col] = a0 ^ a1 ^ run_network(mul2_network, a2) ^ run_network(mul3_network, a3)
+        state[3][col] = run_network(mul3_network, a0) ^ a1 ^ a2 ^ run_network(mul2_network, a3)
 
+# ── AES key schedule ───────────────────────────────────────────────────────────
 
-def _rot_word(word):
-    return word[1:] + word[:1]
+def expand_key(key_bytes):
+    # Derives all 11 round keys from the original 16-byte key
+    # Uses the S-Box network for SubWord step
+    rcon = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36]
 
-
-def _sub_word(word):
-    return [_nn_sbox(byte) for byte in word]
-
-
-def _expand_key(key_bytes):
-    words = [list(key_bytes[i:i + 4]) for i in range(0, 16, 4)]
-    rcon_values = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36]
+    words = []
+    for i in range(4):
+        words.append(list(key_bytes[i * 4 : i * 4 + 4]))
 
     for i in range(4, 44):
         temp = words[i - 1][:]
-        if i % 4 == 0:
-            temp = _sub_word(_rot_word(temp))
-            temp[0] ^= rcon_values[i // 4 - 1]
-        words.append([words[i - 4][j] ^ temp[j] for j in range(4)])
 
+        if i % 4 == 0:
+            # RotWord: rotate left by 1
+            temp = [temp[1], temp[2], temp[3], temp[0]]
+            # SubWord: apply S-Box to each byte using the neural network
+            temp = [run_network(sbox_network, b) for b in temp]
+            # XOR with round constant
+            temp[0] = temp[0] ^ rcon[i // 4 - 1]
+
+        new_word = []
+        for j in range(4):
+            new_word.append(words[i - 4][j] ^ temp[j])
+        words.append(new_word)
+
+    # Group words into 11 round keys of 16 bytes each
     round_keys = []
-    for round_index in range(11):
-        round_key_bytes = []
+    for r in range(11):
+        rk = []
         for col in range(4):
-            word = words[round_index * 4 + col]
-            round_key_bytes.extend(word)
-        round_keys.append(bytes(round_key_bytes))
+            for byte in words[r * 4 + col]:
+                rk.append(byte)
+        round_keys.append(bytes(rk))
+
     return round_keys
 
+# ── Full AES-128 encryption ────────────────────────────────────────────────────
 
 def aes_encrypt_block(plaintext, key):
-    if len(plaintext) != 16 or len(key) != 16:
-        raise ValueError("AES-128 expects 16-byte plaintext and key blocks")
+    # Encrypts one 16-byte block using AES-128 with neural network sub-operations
+    state = bytes_to_state(plaintext)
+    round_keys = expand_key(key)
 
-    state = _bytes_to_state(plaintext)
-    round_keys = _expand_key(key)
-    
-    _add_round_key(state, round_keys[0])
+    # Initial round key addition
+    add_round_key(state, round_keys[0])
 
-    for round_index in range(1, 10):
-        _sub_bytes(state)
-        _shift_rows(state)
-        _mix_columns(state)
-        _add_round_key(state, round_keys[round_index])
+    # 9 full rounds: SubBytes -> ShiftRows -> MixColumns -> AddRoundKey
+    for r in range(1, 10):
+        sub_bytes(state)
+        shift_rows(state)
+        mix_columns(state)
+        add_round_key(state, round_keys[r])
 
-    _sub_bytes(state)
-    _shift_rows(state)
-    _add_round_key(state, round_keys[10])
+    # Final round: no MixColumns
+    sub_bytes(state)
+    shift_rows(state)
+    add_round_key(state, round_keys[10])
 
-    return _state_to_bytes(state)
+    return state_to_bytes(state)

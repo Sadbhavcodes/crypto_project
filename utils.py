@@ -1,3 +1,5 @@
+# AES S-Box lookup table (standard, 256 entries)
+# Maps each byte value to its substituted output
 AES_SBOX = [
     0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5,
     0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
@@ -33,7 +35,7 @@ AES_SBOX = [
     0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
 ]
 
-
+# MUL2 table: multiply each byte by 2 in GF(2^8) — used in MixColumns
 MUL2 = [
     0x00, 0x02, 0x04, 0x06, 0x08, 0x0a, 0x0c, 0x0e,
     0x10, 0x12, 0x14, 0x16, 0x18, 0x1a, 0x1c, 0x1e,
@@ -69,6 +71,7 @@ MUL2 = [
     0xeb, 0xe9, 0xef, 0xed, 0xe3, 0xe1, 0xe7, 0xe5,
 ]
 
+# MUL3 table: multiply each byte by 3 in GF(2^8) — used in MixColumns
 MUL3 = [
     0x00, 0x03, 0x06, 0x05, 0x0c, 0x0f, 0x0a, 0x09,
     0x18, 0x1b, 0x1e, 0x1d, 0x14, 0x17, 0x12, 0x11,
@@ -105,16 +108,7 @@ MUL3 = [
 ]
 
 
-def mul2(bits):
-    value = bits_to_int(bits)
-    return int_to_bits(MUL2[value])
-
-
-def mul3(bits):
-    value = bits_to_int(bits)
-    return int_to_bits(MUL3[value])
-
-
+# Convert integer 0-255 to a tuple of 8 bits e.g. 6 -> (0,0,0,0,0,1,1,0)
 def int_to_bits(x):
     bits = []
     for char in f"{x:08b}":
@@ -122,6 +116,7 @@ def int_to_bits(x):
     return tuple(bits)
 
 
+# Convert a tuple of 8 bits back to an integer e.g. (0,0,0,0,0,1,1,0) -> 6
 def bits_to_int(bits):
     result = ""
     for b in bits:
@@ -129,7 +124,19 @@ def bits_to_int(bits):
     return int(result, 2)
 
 
+# Run one byte through the AES S-Box (input and output are 8-bit tuples)
 def aes_sbox(bits):
     value = bits_to_int(bits)
     return int_to_bits(AES_SBOX[value])
 
+
+# Multiply one byte by 2 in GF(2^8) — used in MixColumns
+def mul2(bits):
+    value = bits_to_int(bits)
+    return int_to_bits(MUL2[value])
+
+
+# Multiply one byte by 3 in GF(2^8) — used in MixColumns
+def mul3(bits):
+    value = bits_to_int(bits)
+    return int_to_bits(MUL3[value])
