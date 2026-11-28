@@ -170,3 +170,205 @@ def aes_encrypt_block(plaintext, key):
     add_round_key(state, round_keys[10])
 
     return state_to_bytes(state)
+
+
+
+# ── Continuous Neural AES (float-bit forward pass for Sections 7–9) ───────────
+# Unlike aes_encrypt_block() above (which thresholds outputs back to 0/1 ints),
+# nn_aes_encrypt_bits() keeps all 128 state values as real floats so small
+# perturbations (e.g. -0.01, +0.01, 0.9) propagate through the ReLU layers.
+
+from compiler import relu
+
+_ALL_8BIT_INPUTS = list(product((0, 1), repeat=8))
+_SBOX_BITS_TABLE = [aes_sbox(bits) for bits in _ALL_8BIT_INPUTS]
+_MUL2_BITS_TABLE = [mul2(bits) for bits in _ALL_8BIT_INPUTS]
+_MUL3_BITS_TABLE = [mul3(bits) for bits in _ALL_8BIT_INPUTS]
+
+
+def bytes_to_float_bits(block):
+    """Convert a 16-byte block into a list of 128 floats (0.0 or 1.0)."""
+    bits = []
+    for byte in block:
+        for b in int_to_bits(byte):
+            bits.append(float(b))
+    return bits
+
+
+def float_bits_to_bytes(bits):
+    """Convert 128 binary-valued floats back into 16 bytes."""
+    out = []
+    for i in range(0, 128, 8):
+        byte_bits = tuple(1 if b > 0.5 else 0 for b in bits[i : i + 8])
+        out.append(bits_to_int(byte_bits))
+    return bytes(out)
+
+
+def nn_xor_bit(x, y):
+    """Section 4.1: NN_XOR(x, y) = ReLU(x - y) + ReLU(y - x) = |x - y|."""
+    return relu(x - y) + relu(y - x)
+
+
+def nn_xor4_bit(x0, x1, x2, x3):
+    """4-way XOR corner network (8 active odd-parity corners in {0,1}^4)."""
+    if (
+        (x0 == 0.0 or x0 == 1.0)
+        and (x1 == 0.0 or x1 == 1.0)
+        and (x2 == 0.0 or x2 == 1.0)
+        and (x3 == 0.0 or x3 == 1.0)
+    ):
+        return float(int(x0) ^ int(x1) ^ int(x2) ^ int(x3))
+
+    # Sum of corner_b(x) over the 8 corners with odd parity
+    n0, n1, n2, n3 = 1.0 - x0, 1.0 - x1, 1.0 - x2, 1.0 - x3
+    total = 0.0
+    for b0, b1, b2, b3 in (
+        (0, 0, 0, 1), (0, 0, 1, 0), (0, 1, 0, 0), (1, 0, 0, 0),
+        (0, 1, 1, 1), (1, 0, 1, 1), (1, 1, 0, 1), (1, 1, 1, 0),
+    ):
+        v = (
+            (x0 if b0 else n0)
+            + (x1 if b1 else n1)
+            + (x2 if b2 else n2)
+            + (x3 if b3 else n3)
+            - 3.0
+        )
+        if v > 0.0:
+            total += v
+    return total
+
+
+def eval_corner_network_8(bits_table, x):
+    """Exact evaluation of Algorithm 1's 8-bit corner network on real inputs x.
+
+    Mathematically identical to predict(boolean_to_nn(table), x), but evaluates
+    the 256 shared corners once (split into 4-bit halves with exact pruning)
+    and fast-paths exact 0.0/1.0 inputs (proven exact by Definition 5).
+    """
+    if (
+        (x[0] == 0.0 or x[0] == 1.0)
+        and (x[1] == 0.0 or x[1] == 1.0)
+        and (x[2] == 0.0 or x[2] == 1.0)
+        and (x[3] == 0.0 or x[3] == 1.0)
+        and (x[4] == 0.0 or x[4] == 1.0)
+        and (x[5] == 0.0 or x[5] == 1.0)
+        and (x[6] == 0.0 or x[6] == 1.0)
+        and (x[7] == 0.0 or x[7] == 1.0)
+    ):
+        idx = (
+            (int(x[0]) << 7) | (int(x[1]) << 6) | (int(x[2]) << 5) | (int(x[3]) << 4)
+            | (int(x[4]) << 3) | (int(x[5]) << 2) | (int(x[6]) << 1) | int(x[7])
+        )
+        t = bits_table[idx]
+        return (
+            float(t[0]), float(t[1]), float(t[2]), float(t[3]),
+            float(t[4]), float(t[5]), float(t[6]), float(t[7]),
+        )
+
+    x0, x1, x2, x3, x4, x5, x6, x7 = x
+    n0, n1, n2, n3 = 1.0 - x0, 1.0 - x1, 1.0 - x2, 1.0 - x3
+    n4, n5, n6, n7 = 1.0 - x4, 1.0 - x5, 1.0 - x6, 1.0 - x7
+
+    hi = [
+        (x0 if a & 8 else n0) + (x1 if a & 4 else n1) + (x2 if a & 2 else n2) + (x3 if a & 1 else n3) - 7.0
+        for a in range(16)
+    ]
+    lo = [
+        (x4 if b & 8 else n4) + (x5 if b & 4 else n5) + (x6 if b & 2 else n6) + (x7 if b & 1 else n7)
+        for b in range(16)
+    ]
+    lo_max = max(lo)
+
+    o0 = o1 = o2 = o3 = o4 = o5 = o6 = o7 = 0.0
+    for a in range(16):
+        h = hi[a]
+        if h + lo_max <= 0.0:
+            continue
+        base = a << 4
+        for b in range(16):
+            v = h + lo[b]
+            if v > 0.0:
+                out = bits_table[base + b]
+                if out[0]: o0 += v
+                if out[1]: o1 += v
+                if out[2]: o2 += v
+                if out[3]: o3 += v
+                if out[4]: o4 += v
+                if out[5]: o5 += v
+                if out[6]: o6 += v
+                if out[7]: o7 += v
+    return (o0, o1, o2, o3, o4, o5, o6, o7)
+
+
+def _nn_add_round_key(state_bytes_bits, rk_bits):
+    return [
+        tuple(nn_xor_bit(state_bytes_bits[b][i], rk_bits[b][i]) for i in range(8))
+        for b in range(16)
+    ]
+
+
+def _nn_sub_bytes(state_bytes_bits):
+    return [eval_corner_network_8(_SBOX_BITS_TABLE, byte_bits) for byte_bits in state_bytes_bits]
+
+
+def _nn_shift_rows(s):
+    # Column-major 16-byte state: row r, col c is at index r + 4*c
+    return [
+        s[0], s[5], s[10], s[15],
+        s[4], s[9], s[14], s[3],
+        s[8], s[13], s[2], s[7],
+        s[12], s[1], s[6], s[11],
+    ]
+
+
+def _nn_mix_columns(s):
+    out = [None] * 16
+    for col in range(4):
+        idx = col * 4
+        a0, a1, a2, a3 = s[idx], s[idx + 1], s[idx + 2], s[idx + 3]
+        m2_0 = eval_corner_network_8(_MUL2_BITS_TABLE, a0)
+        m2_1 = eval_corner_network_8(_MUL2_BITS_TABLE, a1)
+        m2_2 = eval_corner_network_8(_MUL2_BITS_TABLE, a2)
+        m2_3 = eval_corner_network_8(_MUL2_BITS_TABLE, a3)
+        m3_0 = eval_corner_network_8(_MUL3_BITS_TABLE, a0)
+        m3_1 = eval_corner_network_8(_MUL3_BITS_TABLE, a1)
+        m3_2 = eval_corner_network_8(_MUL3_BITS_TABLE, a2)
+        m3_3 = eval_corner_network_8(_MUL3_BITS_TABLE, a3)
+
+        out[idx]     = tuple(nn_xor4_bit(m2_0[i], m3_1[i], a2[i], a3[i]) for i in range(8))
+        out[idx + 1] = tuple(nn_xor4_bit(a0[i], m2_1[i], m3_2[i], a3[i]) for i in range(8))
+        out[idx + 2] = tuple(nn_xor4_bit(a0[i], a1[i], m2_2[i], m3_3[i]) for i in range(8))
+        out[idx + 3] = tuple(nn_xor4_bit(m3_0[i], a1[i], a2[i], m2_3[i]) for i in range(8))
+    return out
+
+
+def prepare_round_key_bits(key_bytes):
+    """Precompute the 11 round keys as 16x8 float-bit tuples (Algorithm 2 line 1)."""
+    round_keys = expand_key(key_bytes)
+    return [
+        [tuple(float(b) for b in int_to_bits(byte)) for byte in rk]
+        for rk in round_keys
+    ]
+
+
+def nn_aes_encrypt_bits(plaintext_bits, key_bytes=None, round_key_bits=None):
+    """Algorithm 2 (NN_AES_k): continuous ReLU AES-128 on 128 real-valued bits."""
+    if round_key_bits is None:
+        if key_bytes is None:
+            raise ValueError("Provide either key_bytes or round_key_bits.")
+        round_key_bits = prepare_round_key_bits(key_bytes)
+
+    state = [tuple(float(b) for b in plaintext_bits[i : i + 8]) for i in range(0, 128, 8)]
+
+    state = _nn_add_round_key(state, round_key_bits[0])
+    for r in range(1, 10):
+        state = _nn_sub_bytes(state)
+        state = _nn_shift_rows(state)
+        state = _nn_mix_columns(state)
+        state = _nn_add_round_key(state, round_key_bits[r])
+
+    state = _nn_sub_bytes(state)
+    state = _nn_shift_rows(state)
+    state = _nn_add_round_key(state, round_key_bits[10])
+
+    return [bit for byte_bits in state for bit in byte_bits]
